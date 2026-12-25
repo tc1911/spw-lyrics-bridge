@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "dev.tc191.spw"
-version = "1.0.0"
+version = "1.1.0"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -34,8 +34,8 @@ dependencies {
 spmod {
     PluginClass = "dev.tc191.spw.lyricsbridge.MainPlugin"
     PluginId = "dev.tc191.spw.lyricsbridge"
-    PluginName = "Noctalia 歌词桥"
-    PluginDescription = "把 Salt Player 的歌词、进度和播放状态推送给 Noctalia 的歌词组件"
-    PluginVersion = "1.0.0"
+    PluginName = "歌词桥"
+    PluginDescription = "把 Salt Player 的歌词和进度推给 Noctalia 歌词组件、Kotonoha，并通过本地 HTTP 接口供 SPlayer Next 插件取用"
+    PluginVersion = "1.1.0"
     PluginProvider = "tc191"
 }

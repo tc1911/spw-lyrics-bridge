@@ -6,7 +6,9 @@ import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import org.pf4j.Extension
 import java.io.File
+import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -41,6 +43,8 @@ object LyricsBridge {
     private const val ADAPTER_ID = "spw-lyricsbridge"
     private const val KOTONOHA_PORT = 28745
     private const val KOTONOHA_PATH = "/kotonoha/adapter"
+    private const val HTTP_HOST = "127.0.0.1"
+    private const val HTTP_PORT = 28746
 
     private data class Track(
         val title: String,
@@ -56,6 +60,9 @@ object LyricsBridge {
 
     @Volatile
     private var ticker: java.util.concurrent.ScheduledExecutorService? = null
+
+    @Volatile
+    private var httpServer: ServerSocket? = null
 
     private var tickCount = 0
 
@@ -102,6 +109,7 @@ object LyricsBridge {
                 if (tickCount % 10 == 0) pushFull(lines) else sendKotonohaClock()
             }
         }, 1000L, 1000L, TimeUnit.MILLISECONDS)
+        startHttpServer()
         ex.execute {
             try {
                 playing = WorkshopApi.playback.isPlaying()
@@ -121,6 +129,7 @@ object LyricsBridge {
 
     fun stop() {
         active = false
+        stopHttpServer()
         ticker?.shutdownNow()
         ticker = null
         executor?.shutdownNow()
@@ -139,6 +148,10 @@ object LyricsBridge {
         lines = emptyList()
         positionMs = 0L
         submit {
+            if ((track?.durationMs ?: 0L) <= 0L) {
+                val lengthMs = fetchPlayerctlLengthMs()
+                if (lengthMs > 0L) track = track?.copy(durationMs = lengthMs)
+            }
             cover = fetchCover()
             pushFull(emptyList())
         }
@@ -358,6 +371,12 @@ object LyricsBridge {
         }
     }
 
+    private fun fetchPlayerctlLengthMs(): Long {
+        val raw = runPlayerctl("{{mpris:length}}") ?: return 0L
+        val lengthUs = raw.trim().toLongOrNull() ?: return 0L
+        return if (lengthUs > 0L) lengthUs / 1000 else 0L
+    }
+
     private fun uriToPath(uri: String): String {
         if (!uri.startsWith("file://")) return uri
         return try {
@@ -520,6 +539,223 @@ object LyricsBridge {
             }
         } catch (_: Throwable) {
         }
+    }
+
+    private data class HttpResp(val status: Int, val body: String)
+
+    private fun startHttpServer() {
+        if (httpServer != null) return
+        try {
+            val server = ServerSocket()
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(HTTP_HOST, HTTP_PORT))
+            httpServer = server
+            Thread({ httpLoop(server) }, "spw-lyricsbridge-http").apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopHttpServer() {
+        try {
+            httpServer?.close()
+        } catch (_: Throwable) {
+        }
+        httpServer = null
+    }
+
+    private fun httpLoop(server: ServerSocket) {
+        while (active && !server.isClosed) {
+            val socket = try {
+                server.accept()
+            } catch (_: Throwable) {
+                break
+            }
+            try {
+                socket.use { client ->
+                    client.soTimeout = 2000
+                    val reader = client.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    val requestLine = reader.readLine()
+                    if (requestLine != null) {
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val parts = requestLine.split(" ", limit = 3)
+                        val method = parts.getOrNull(0) ?: ""
+                        val target = parts.getOrNull(1) ?: ""
+                        val response = when (method) {
+                            "GET", "HEAD" -> route(target)
+                            else -> HttpResp(405, "{\"error\":\"method_not_allowed\"}")
+                        }
+                        writeHttp(client.getOutputStream(), response, method == "HEAD")
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun route(target: String): HttpResp {
+        val queryIndex = target.indexOf('?')
+        val path = if (queryIndex >= 0) target.substring(0, queryIndex) else target
+        val query = if (queryIndex >= 0) parseQuery(target.substring(queryIndex + 1)) else emptyMap()
+        return when (path) {
+            "/spw/current" -> HttpResp(200, currentJson())
+            "/spw/lyrics" -> lyricsResponse(query)
+            else -> HttpResp(404, "{\"error\":\"not_found\"}")
+        }
+    }
+
+    private fun parseQuery(query: String): Map<String, String> {
+        if (query.isEmpty()) return emptyMap()
+        val result = HashMap<String, String>()
+        for (part in query.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val key = if (eq >= 0) part.substring(0, eq) else part
+            val value = if (eq >= 0) part.substring(eq + 1) else ""
+            try {
+                result[URLDecoder.decode(key, StandardCharsets.UTF_8.name())] =
+                    URLDecoder.decode(value, StandardCharsets.UTF_8.name())
+            } catch (_: Throwable) {
+            }
+        }
+        return result
+    }
+
+    private fun currentJson(): String {
+        val current = track
+        val sb = StringBuilder(256)
+        sb.append('{')
+        sb.append("\"playing\":").append(playing).append(',')
+        sb.append("\"positionMs\":").append(positionMs).append(',')
+        sb.append("\"track\":")
+        if (current == null) sb.append("null") else sb.append(trackPlainJson(current))
+        sb.append('}')
+        return sb.toString()
+    }
+
+    private fun trackPlainJson(track: Track): String {
+        val sb = StringBuilder(256)
+        sb.append('{')
+        sb.append("\"id\":").append(jsonString(track.id)).append(',')
+        sb.append("\"title\":").append(jsonString(track.title)).append(',')
+        sb.append("\"artist\":").append(jsonString(track.artist)).append(',')
+        sb.append("\"album\":").append(jsonString(track.album)).append(',')
+        sb.append("\"durationMs\":").append(track.durationMs.coerceAtLeast(0L)).append(',')
+        sb.append("\"path\":").append(jsonString(track.path))
+        sb.append('}')
+        return sb.toString()
+    }
+
+    private fun lyricsResponse(query: Map<String, String>): HttpResp {
+        val current = track ?: return HttpResp(404, "{\"error\":\"no_track\"}")
+        val requestedId = query["id"]?.trim().orEmpty()
+        if (requestedId.isNotEmpty() && requestedId != current.id) {
+            return HttpResp(404, "{\"error\":\"track_mismatch\"}")
+        }
+        val sorted = lines.filter { it.startTime >= 0 }.sortedBy { it.startTime }
+        val lrc = lrcText(current, sorted, translation = false)
+        val tlyric = lrcText(current, sorted, translation = true)
+        val awlyric = yrcText(sorted)
+        val sb = StringBuilder(1024)
+        sb.append('{')
+        sb.append("\"id\":").append(jsonString(current.id)).append(',')
+        sb.append("\"title\":").append(jsonString(current.title)).append(',')
+        sb.append("\"artist\":").append(jsonString(current.artist)).append(',')
+        sb.append("\"album\":").append(jsonString(current.album)).append(',')
+        sb.append("\"durationMs\":").append(current.durationMs.coerceAtLeast(0L)).append(',')
+        sb.append("\"lrc\":").append(jsonString(lrc)).append(',')
+        sb.append("\"tlyric\":").append(jsonString(tlyric)).append(',')
+        sb.append("\"awlyric\":").append(jsonString(awlyric)).append(',')
+        sb.append("\"wordTimed\":").append(awlyric.isNotEmpty())
+        sb.append('}')
+        return HttpResp(200, sb.toString())
+    }
+
+    private fun lrcText(track: Track, lines: List<LyricsLine>, translation: Boolean): String {
+        val sb = StringBuilder(2048)
+        if (!translation) {
+            if (track.title.isNotEmpty()) sb.append("[ti:").append(lrcMeta(track.title)).append("]\n")
+            if (track.artist.isNotEmpty()) sb.append("[ar:").append(lrcMeta(track.artist)).append("]\n")
+            if (track.album.isNotEmpty()) sb.append("[al:").append(lrcMeta(track.album)).append("]\n")
+            if (track.durationMs > 0) sb.append("[length:").append(lrcMeta(lrcLength(track.durationMs))).append("]\n")
+        }
+        for (line in lines) {
+            val text = if (translation) (line.pureSubText ?: "") else line.pureMainText
+            if (text.isEmpty()) continue
+            sb.append('[').append(lrcTime(line.startTime)).append(']')
+                .append(text.replace('\n', ' ').replace('\r', ' ')).append('\n')
+        }
+        return sb.toString()
+    }
+
+    private fun lrcMeta(value: String): String = value.replace('[', '(').replace(']', ')').replace('\n', ' ').replace('\r', ' ')
+
+    private fun lrcTime(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        val minutes = total / 60000
+        val seconds = (total % 60000) / 1000
+        val centis = (total % 1000) / 10
+        return String.format(Locale.ROOT, "%02d:%02d.%02d", minutes, seconds, centis)
+    }
+
+    private fun lrcLength(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        return String.format(Locale.ROOT, "%02d:%02d", total / 60000, (total % 60000) / 1000)
+    }
+
+    /**
+     * 把 SPW 的歌词时间轴写成 YRC 逐字文本：`[行起始ms,行时长ms](词起始ms,词时长ms,0)词...`。
+     * 没有合法逐字单元的行退化成一个覆盖整行的 "词"。
+     */
+    private fun yrcText(lines: List<LyricsLine>): String {
+        val sb = StringBuilder(4096)
+        for (line in lines) {
+            val text = line.pureMainText
+            if (text.isEmpty()) continue
+            val start = line.startTime.coerceAtLeast(0L)
+            val end = line.endTime.coerceAtLeast(start)
+            val duration = end - start
+            sb.append('[').append(start).append(',').append(duration).append(']')
+            val words = buildWords(line)
+            if (words != null) {
+                for (word in words) {
+                    sb.append('(').append(word.first).append(',')
+                        .append((word.second - word.first).coerceAtLeast(0L)).append(",0)")
+                        .append(yrcText(word.third))
+                }
+            } else {
+                sb.append('(').append(start).append(',').append(duration).append(",0)")
+                    .append(yrcText(text))
+            }
+            sb.append('\n')
+        }
+        return sb.toString()
+    }
+
+    private fun yrcText(value: String): String = value
+        .replace('\n', ' ')
+        .replace('\r', ' ')
+        .replace('(', '（')
+        .replace(')', '）')
+
+    private fun writeHttp(out: OutputStream, response: HttpResp, headOnly: Boolean) {
+        val body = response.body.toByteArray(StandardCharsets.UTF_8)
+        val reason = when (response.status) {
+            200 -> "OK"
+            404 -> "Not Found"
+            405 -> "Method Not Allowed"
+            else -> "Internal Server Error"
+        }
+        val head = "HTTP/1.1 ${response.status} $reason\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${body.size}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(head.toByteArray(StandardCharsets.US_ASCII))
+        if (!headOnly) out.write(body)
+        out.flush()
     }
 
     private fun jsonString(value: String): String {
