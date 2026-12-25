@@ -1,119 +1,130 @@
 # spw-lyrics-bridge
 
-Salt Player for Windows（SPW，Steam / Microsoft Store 的桌面版）创意工坊插件：把当前曲目、歌词时间轴、逐字时间、播放进度和封面推给本地的歌词显示端。
+本地歌词 hub：接住各个歌词提供方（Salt Player for Windows 的插件、SPlayer Next 等）的曲目 / 歌词 / 进度，选出一个当前活跃的提供方，再转发给各个歌词显示端（Noctalia 的 lyrics 组件、Kotonoha 等）。
 
-目前接了三个接收端：
+```
+SPW 插件 (Kotlin) ─┐
+                   ├─ POST /ingest/<provider> ─▶ lyrics_hub.py ─▶ Noctalia lyrics 插件（noctalia msg push-state）
+SPlayer Next（轮询）┘                                │
+                                                    └▶ Kotonoha（POST /kotonoha/adapter：snapshot / clock）
+```
 
-| 接收端 | 协议 | 说明 |
-| --- | --- | --- |
-| Noctalia 的 `h465855hgg/lyrics` 插件 | 外部推送（`noctalia msg plugin ... push-state`） | bar 里的歌词组件 / 桌面歌词 |
-| [Kotonoha](https://github.com/locez/kotonoha) | 外部 adapter（`POST /kotonoha/adapter`） | Wayland 桌面歌词浮层 |
-| SPlayer Next | 本地 HTTP + SPlayer Next 插件（`splayer-next/spw-lyrics-bridge.js`） | 作为 SPlayer Next 的歌词来源 |
-
-插件本身不联网，也不做歌词解析：它只读 SPW 已经解析好的歌词（本地 `.lrc`、内嵌歌词、SPW 里配的在线来源都可以），所以歌词来源和 SPW 保持一致。
+- `hub/lyrics_hub.py`：中间层，Python 3 标准库实现，不引第三方依赖
+- `src/`：Salt Player for Windows（SPW）创意工坊插件，作为提供方只往 hub 上报
+- 其他提供方：SPlayer Next 由 hub 轮询它的 External API（默认 `127.0.0.1:14558`，需要在 SPlayer Next 设置里打开 External API）
 
 插件 ID：`dev.tc191.spw.lyricsbridge`
 
 ## 环境
 
-- Salt Player for Windows 1.20.0（Workshop API `0.1.0-dev25`）
-- 构建用 JDK 25（`./gradlew plugin`）
+- Python 3（跑 hub）
+- Salt Player for Windows 1.20.0（Workshop API `0.1.0-dev25`），构建用 JDK 25
 - 接收端（按需）：
   - Noctalia + 社区插件 `h465855hgg/lyrics`
   - Kotonoha（`--port` 默认 28745）
-  - SPlayer Next（仓库里的 `splayer-next/spw-lyrics-bridge.js`）
+- 提供方：SPlayer Next（External API）
 
-## 构建
+## 运行 hub
+
+```sh
+python3 hub/lyrics_hub.py
+```
+
+或者用仓库里的 systemd 用户服务（按实际情况改 `ExecStart` 路径）：
+
+```sh
+cp hub/lyrics-hub.service ~/.config/systemd/user/
+systemctl --user enable --now lyrics-hub.service
+```
+
+常用环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LYRICS_HUB_PORT` | `28747` | hub 监听端口（只绑 `127.0.0.1`） |
+| `LYRICS_HUB_PRIORITY` | `spw,splayernext` | 多个提供方同时在播时的优先级（逗号分隔） |
+| `LYRICS_HUB_STALE` | `15` | 多少秒没更新就把提供方当离线 |
+| `LYRICS_HUB_SPLAYER` | `1` | 设为 `0` 关掉 SPlayer Next 轮询 |
+| `LYRICS_HUB_SPLAYER_URL` | `http://127.0.0.1:14558` | SPlayer Next External API 地址 |
+| `LYRICS_HUB_NOCTALIA` | `/usr/bin/noctalia` | noctalia 命令路径 |
+| `LYRICS_HUB_NOCTALIA_SERVICE` | `h465855hgg/lyrics:service` | Noctalia lyrics 插件的 service 入口 |
+| `LYRICS_HUB_KOTONOHA_PORT` | `28745` | Kotonoha adapter 端口 |
+| `LYRICS_HUB_CLOCK_INTERVAL` | `1.0` | 时钟更新间隔（秒） |
+| `LYRICS_HUB_FULL_REFRESH` | `10.0` | 每隔多少秒重发一次全量状态 |
+
+调试：`curl http://127.0.0.1:28747/status` 能看到当前活跃的提供方和每个提供方的状态。
+
+## 提供方协议（provider → hub）
+
+`POST http://127.0.0.1:28747/ingest/<provider>`，body 是 JSON。提供方可以只发变化的部分：
+
+- 时钟：`{"playing": true, "positionMs": 12345}`
+- 全量：`{"playing": ..., "positionMs": ..., "track": {...}, "cover": "/path/to/cover.png", "lines": [...]}`
+
+`track` 字段：`id`、`title`、`artist`、`album`、`durationMs`、`path`（可选）。
+`lines` 每行：`startMs`、`endMs`、`text`、`translation`（可空）、`words`（可空，`[{"startMs","endMs","text"}]`）。
+不带 `lines` 的请求不会动已有歌词；带 `lines`（包括 `[]`）就整份替换。
+
+## 提供方接入
+
+### SPW 插件
 
 ```sh
 export JAVA_HOME=/path/to/jdk-25
 ./gradlew plugin
 ```
 
-产物在 `build/libs/plugin-dev.tc191.spw.lyricsbridge-1.1.0.spmod`。
+产物 `build/libs/plugin-dev.tc191.spw.lyricsbridge-1.2.0.spmod`，安装到 SPW：
 
-## 安装
+1. 「设置 → 创意工坊 → 模组管理 → 导入模组」选 `.spmod`；或
+2. 复制到 `~/.local/share/Salt Player/workshop/plugins/`，并在同目录 `enabled.txt` 里加一行 `dev.tc191.spw.lyricsbridge`，然后重启 SPW
 
-任选其一：
+更新时先删掉旧的解包目录 `workshop/plugins/plugin-dev.tc191.spw.lyricsbridge-*` 再重启。
 
-1. 在 SPW 的「设置 → 创意工坊 → 模组管理 → 导入模组」选择 `.spmod`，启用即可。
-2. 手动安装：把 `.spmod` 复制到 `~/.local/share/Salt Player/workshop/plugins/`，并在同目录的 `enabled.txt` 里加一行 `dev.tc191.spw.lyricsbridge`，然后重启 SPW。
+插件不申请任何 SPW 权限，曲目信息来自扩展点回调，封面和时长通过 `playerctl` 补；封面会先复制到 `~/.cache/spw-noctalia-lyrics/`（路径里不能带空格）。
 
-更新插件时先删掉旧的解包目录 `workshop/plugins/plugin-dev.tc191.spw.lyricsbridge-*` 再重启，否则宿主不会重新解包。
+### SPlayer Next
 
-插件不申请任何 SPW 权限（不需要 `library-read`），曲目信息来自扩展点回调，封面和 MPRIS 信息通过 `playerctl` 读取。
+在 SPlayer Next 里打开「设置 → External API」（`externalApi.enabled = true`，默认端口 14558），hub 会轮询：
+
+- `/api/now-playing`：曲目、位置、播放状态、`lyricAvailable`
+- `/api/lyrics`：解析好的逐行 / 逐词歌词和翻译
+
+不需要装任何 SPlayer Next 插件。SPlayer Next 没开时轮询失败会自动忽略。
 
 ## 接收端配置
 
 ### Noctalia lyrics 插件
 
-把歌词来源切到 `external`，否则 Noctalia 自己也会联网抓歌词并覆盖推送：
+歌词来源要切到 `external`，否则 Noctalia 自己也会联网抓歌词并覆盖推送：
 
 ```sh
 noctalia msg config-set 'plugin_settings."h465855hgg/lyrics".lyrics_source' "'external'"
 ```
 
-组件设置上：
+组件设置：
 
-- `text_alignment` 用 `center` / `left`；用 `right` 时 cover 或 glyph 不会显示（Noctalia 组件自身的问题）
-- 想在没有封面时显示音乐图标，需要 `show_glyph = true`、`glyph = "music"`
-- 封面：SPW 的 MPRIS `artUrl` 路径带空格（`Salt Player`），组件里的 `fileExists` 会失败，所以插件会把封面复制到 `~/.cache/spw-noctalia-lyrics/` 再推路径
+- `text_alignment` 用 `center` / `left`；`right` 时 cover 或 glyph 不会显示（组件自身的问题）
+- 想在没有封面时显示音乐图标：`show_glyph = true`、`glyph = "music"`
 
 ### Kotonoha
 
-在 `~/.config/kotonoha/config.json` 里把 `display_sources` 改成 `["adapter"]`（默认 `["mpris","cider","adapter"]`），否则 Kotonoha 自己的 MPRIS 流程会一直拿着显示所有权，adapter 的消息会被收下但不显示。改完重启 Kotonoha。
+`~/.config/kotonoha/config.json` 里把 `display_sources` 改成 `["adapter"]`（默认 `["mpris","cider","adapter"]`），否则 Kotonoha 自己的 MPRIS 流程会一直拿着显示所有权。改完重启 Kotonoha。
 
-### SPlayer Next
+## 仲裁与转发
 
-插件会在本地起一个只监听 `127.0.0.1:28746` 的 HTTP 接口（由 SPW 插件进程提供），SPlayer Next 侧用仓库里的 JS 插件去取：
-
-| 接口 | 返回 |
-| --- | --- |
-| `GET /spw/current` | `{playing, positionMs, track: {id, title, artist, album, durationMs, path}}` |
-| `GET /spw/lyrics[?id=<trackId>]` | `{id, title, artist, album, durationMs, lrc, tlyric, awlyric, wordTimed}` |
-
-- `lrc`：标准 LRC（含 `[ti:]`/`[ar:]`/`[al:]`/`[length:]`）
-- `tlyric`：翻译 LRC（与 `lrc` 时间轴对应，无翻译时为空）
-- `awlyric`：YRC 逐字格式（`[行start,行时长](词start,词时长,0)词…`）；没有合法逐字单元的行退化成整行一个词
-- `id` 不匹配或没有曲目时返回 404
-
-安装 JS 插件：SPlayer Next 的「设置 → 插件管理 → 本地导入」选择 `splayer-next/spw-lyrics-bridge.js`，或手动放到 `~/.config/SPlayer-Next/app-data/plugins/scripts/` 并把 manifest 写进同目录上一级的 `manifest.json`。
-
-SPlayer Next 侧还需要开启「插件歌词优先」（设置项 `lyric.preferPluginLyric`）：默认关，此时插件只在其它歌词来源都没结果时兜底；打开后插件会与内置来源并行，命中就优先用。
-
-## 行为说明
-
-- **曲目 / 歌词 / 进度**：`PlaybackExtensionPoint` 的 `onBeforeLoadLyrics`（曲目变化）、`onLyricsLinesUpdated`（歌词时间轴）、`onPositionUpdated`（每秒）、`onSeekTo`、`onIsPlayingChanged`。
-- **逐字时间**：
-  - Noctalia：`chars` 数组，按码点展开 SPW 的 `lyricsCells`，字段与文本对不齐时整行退化（空数组，组件整行高亮）
-  - Kotonoha：`words` 数组（`start`/`end`/`text`），同样要求单元文本与行文本一致，否则该行不带 `words`
-  - SPlayer Next：`awlyric` 用 YRC 格式，来源同上
-- **SPlayer Next 的匹配**：`splayer-next/spw-lyrics-bridge.js` 注册 `musicSearch` + `musicLyric` 两个动作。搜索时向 `/spw/current` 取当前曲目，按关键词跟标题/歌手做宽松匹配，命中才返回候选；取歌词时带 `id` 请求 `/spw/lyrics`，桥端再校验一次曲目 id
-- **暂停**：插件有 1 秒定时器，无论是否在播放都会给 Kotonoha 发 `clock`。Kotonoha 的 `MediaClock` 要连续 1.5 秒没有前进且不再是 `Playing` 才判为暂停，所以暂停后会最多再前进约 1–1.5 秒才贴回正确位置，这是 Kotonoha 的设计。
-- **重连**：每 10 秒重发一次完整 snapshot，Kotonoha 重启后可自动接回；Noctalia 的 `push-state` 也是全量状态。
-- **封面刷新**：切歌时 SPW 的 MPRIS `artUrl` 会稍微滞后，所以除了切歌事件，`onPositionUpdated` 里也会检查 `artUrl`，变了就重新复制并推全量。
-
-## 路径常量
-
-都在 `LyricsBridge.kt` 顶部：
-
-| 常量 | 默认值 |
-| --- | --- |
-| `NOCTALIA` | `/usr/bin/noctalia` |
-| `PLAYERCTL` | `/usr/bin/playerctl` |
-| `SERVICE` | `h465855hgg/lyrics:service` |
-| `KOTONOHA_PORT` | `28745` |
-| `HTTP_HOST` / `HTTP_PORT` | `127.0.0.1` / `28746` |
-
-换发行版或改 Kotonoha `--port` 时改这里重新构建即可。
+- 每个提供方超过 `LYRICS_HUB_STALE` 秒没更新就当离线，丢掉
+- 优先选「正在播放」的提供方；多个都在播按 `LYRICS_HUB_PRIORITY` 顺序；都不播时取最近更新的那个
+- 活跃提供方的曲目 / 歌词变了（或每隔 `LYRICS_HUB_FULL_REFRESH` 秒）→ 给两个显示端发全量；其余时间按 `LYRICS_HUB_CLOCK_INTERVAL` 发位置时钟
+- **Noctalia**：逐词时间展开成逐字符 `chars`（文本对不齐就空数组，组件整行高亮）
+- **Kotonoha**：逐词 `words` 要求拼起来等于整行文本；时钟每秒发一次（暂停也发），因为 Kotonoha 的 `MediaClock` 要 1.5 秒没前进且不是 `Playing` 才判暂停，暂停后最多会再走 1–1.5 秒才贴回
 
 ## 已知问题
 
 - Noctalia 组件 `text_alignment = "right"` 时前缀（封面/图标）不渲染。
 - Kotonoha 暂停后约 1–1.5 秒才停住（`STALL_GRACE`）。
-- 插件自己不做任何持久化，状态在内存里，SPW 重启后靠回调重建。
-- SPlayer Next 默认不开 `lyric.preferPluginLyric`，不打开时只在别的来源都没歌词才轮到插件。
-- 仓库里的 `splayer-next/spw-lyrics-bridge.js` 跟桥端口 `28746` 是写死的，改端口要两边一起改。
+- SPlayer Next 的 `externalApi.allowLan` 默认开着时会绑到 `0.0.0.0`，不放心的话在它设置里关掉 LAN 访问。
+- hub 不持久化任何状态，重启后靠提供方下一次上报重建。
 
 ## 许可
 
